@@ -49,6 +49,7 @@ class DataFlowGraph:
     succs: constantdict[pt.Array, frozenset[pt.Array]]
     preds: constantdict[pt.Array, frozenset[pt.Array]]
     node_to_id: frozenbidict[pt.Array, str]
+    output_nodes: frozenset[pt.Array]
 
     def __post_init__(self) -> None:
         all_nodes = frozenset(self.node_to_id)
@@ -59,21 +60,17 @@ class DataFlowGraph:
 
     @cached_property
     def id_preds(self) -> constantdict[str, frozenset[str]]:
-        return constantdict(
-            {
-                self.node_to_id[k]: frozenset(self.node_to_id[v] for v in vs)
-                for k, vs in self.preds.items()
-            }
-        )
+        return constantdict({
+            self.node_to_id[k]: frozenset(self.node_to_id[v] for v in vs)
+            for k, vs in self.preds.items()
+        })
 
     @cached_property
     def id_succs(self) -> constantdict[str, frozenset[str]]:
-        return constantdict(
-            {
-                self.node_to_id[k]: frozenset(self.node_to_id[v] for v in vs)
-                for k, vs in self.succs.items()
-            }
-        )
+        return constantdict({
+            self.node_to_id[k]: frozenset(self.node_to_id[v] for v in vs)
+            for k, vs in self.succs.items()
+        })
 
 
 class DataflowBuilder(pt.transform.CachedWalkMapper[[]]):
@@ -113,12 +110,20 @@ class DataflowBuilder(pt.transform.CachedWalkMapper[[]]):
 
 
 def get_dataflow_graph(expr: pt.transform.ArrayOrNames) -> DataFlowGraph:
+    output_nodes: frozenset[pt.Array]
+    if isinstance(expr, pt.Array):
+        output_nodes = frozenset({expr})
+    else:
+        assert isinstance(expr, pt.DictOfNamedArrays)
+        output_nodes = frozenset(expr._data.values())
+
     builder = DataflowBuilder()
     builder(expr)
     return DataFlowGraph(
         succs=constantdict({k: frozenset(v) for k, v in builder.succs.items()}),
         preds=constantdict({k: frozenset(v) for k, v in builder.preds.items()}),
         node_to_id=frozenbidict(builder.node_to_id),
+        output_nodes=output_nodes,
     )
 
 
@@ -137,6 +142,27 @@ def get_einsum_tiebreak_cost(ensm: pt.Einsum) -> int:
         return 4
 
 
+def _is_fusible_edge(p: pt.Array, v: pt.Array) -> bool:
+    if isinstance(v, pt.IndexLambda):
+        from pytato.raising import (
+            BinaryOp,
+            C99CallOp,
+            LogicalNotOp,
+            TypeCastOp,
+            WhereOp,
+            index_lambda_to_high_level_op,
+        )
+        from pytato.utils import are_shapes_equal
+
+        hlo = index_lambda_to_high_level_op(v)
+        if isinstance(
+            hlo, (BinaryOp, C99CallOp, WhereOp, LogicalNotOp, TypeCastOp)
+        ) and are_shapes_equal(p.shape, v.shape):
+            return True
+
+    return False
+
+
 def solve_dgfem_materialization_eq_using_z3(
     dfg: DataFlowGraph, *, use_tiebreaks: bool = True
 ) -> frozenset[pt.Array]:
@@ -147,107 +173,87 @@ def solve_dgfem_materialization_eq_using_z3(
     import z3  # pyright: ignore[reportMissingTypeStubs]
 
     V = frozenset(dfg.node_to_id.values())
-    c = constantdict(
-        {
-            name: (
-                0
-                if isinstance(
-                    node,
-                    (
-                        pt.AdvancedIndexInContiguousAxes,
-                        pt.AdvancedIndexInNoncontiguousAxes,
-                    ),
-                )
-                else (1 if isinstance(node, pt.Einsum) else 2)
-            )
-            for node, name in dfg.node_to_id.items()
-        }
-    )
-    einsum_nodes = frozenset({k for k, v in c.items() if v == 1})
+    V_ein = frozenset({
+        id_ for node, id_ in dfg.node_to_id.items() if isinstance(node, pt.Einsum)
+    })
+    V_out = frozenset({dfg.node_to_id[node] for node in dfg.output_nodes})
+    assert V_ein <= V and V_out <= V
     preds = dfg.id_preds
-    succs = dfg.id_succs
+
+    # {{{ Compute E_fusible
+
+    E_infusible: set[tuple[str, str]] = set()
+    for v in V:
+        for p in preds[v]:
+            if not _is_fusible_edge(dfg.node_to_id.inv[p], dfg.node_to_id.inv[v]):
+                E_infusible.add((p, v))
+
+    # }}}
+
     opt = z3.Optimize()
-    # f[v]: Materialization decision variables (See Defn. (TODO) in paper)
+
+    # f[v]: Materialization decision variables
     f = constantdict(
         {v: z3.Bool(f"f_{v}") for v in V}  # pyright: ignore[reportUnknownMemberType]
     )
-    # U_f_E[v][u]: True iff node u is in U_f^E(v) (See Defn. (TODO) in paper)
+    # U_M[v][u]: True iff node u is in U_M(v) (See Defn. 5.2 in paper)
     # TODO: optimize this by considering only recursive preds of v.
-    U_f_E = constantdict(
-        {
-            v: constantdict(
-                {
-                    u: z3.Bool(  # pyright: ignore[reportUnknownMemberType]
-                        f"U_{v}_{u}"
+    U_M = constantdict({
+        v: constantdict({
+            u: z3.Bool(  # pyright: ignore[reportUnknownMemberType]
+                f"U_{v}_{u}"
+            )
+            for u in V_ein
+        })
+        for v in V
+    })
+
+    # Construct U_M(v) (See Eqn. (5.5) in the paper)
+    for v in V:
+        for u in V_ein:
+            opt.add(  # pyright: ignore[reportUnknownMemberType]
+                U_M[v][u]
+                == z3.And(  # pyright: ignore[reportUnknownMemberType]
+                    z3.Not(f[v]),  # pyright: ignore[reportUnknownMemberType]
+                    z3.Or(  # pyright: ignore[reportUnknownMemberType]
+                        z3.BoolVal(u == v),  # pyright: ignore[reportUnknownMemberType]
+                        *[U_M[p][u] for p in preds[v]],
+                    ),
+                )
+            )
+
+    # Eq. (5.7):
+    if len(V_ein) > 1:
+        for v in V:
+            if preds[v]:
+                opt.add(  # pyright: ignore[reportUnknownMemberType]
+                    z3.AtMost(  # pyright: ignore[reportUnknownMemberType]
+                        *[
+                            z3.Or(  # pyright: ignore[reportUnknownMemberType]
+                                *[U_M[p][u] for p in preds[v]]
+                            )
+                            for u in V_ein
+                        ],
+                        1,
                     )
-                    for u in einsum_nodes
-                }
-            )
-            for v in V
-        }
-    )
-
-    # Construct U_f^E(v) (See Defn. (TODO) in the paper)
-    for v in V:
-        for u in einsum_nodes:
-            if not preds[v]:
-                # If no predecessors, U is empty
-                opt.add(  # pyright: ignore[reportUnknownMemberType]
-                    U_f_E[v][u] == False  # ruff: ignore[true-false-comparison]
-                )
-            else:
-                u_terms: list[object] = []
-                for p in preds[v]:
-                    if c[p] == 1:
-                        u_terms.append(
-                            z3.And(  # pyright: ignore[reportUnknownMemberType,reportUnknownArgumentType]
-                                z3.Not(  # pyright: ignore[reportUnknownMemberType]
-                                    f[p]
-                                ),
-                                z3.Or(  # pyright: ignore[reportUnknownMemberType]
-                                    u == p, U_f_E[p][u]
-                                ),
-                            )
-                        )
-                    else:
-                        u_terms.append(
-                            z3.And(  # pyright: ignore[reportUnknownMemberType, reportUnknownArgumentType]
-                                z3.Not(  # pyright: ignore[reportUnknownMemberType]
-                                    f[p]
-                                ),
-                                U_f_E[p][u],
-                            )
-                        )
-                # u is in the set if it comes from ANY predecessor path
-                opt.add(  # pyright: ignore[reportUnknownMemberType]
-                    U_f_E[v][u]
-                    == z3.Or(u_terms)  # pyright: ignore[reportUnknownMemberType]
                 )
 
-    # Apply Constraints (See Defn. TODO)
+    # Eq. (5.8)
     for v in V:
-        if c[v] == 2:
-            # |U_f^E(v)| <= 1
-            if len(einsum_nodes) > 1:
+        for p in preds[v]:
+            if (p, v) in E_infusible:
                 opt.add(  # pyright: ignore[reportUnknownMemberType]
-                    z3.AtMost(*U_f_E[v].values(), 1)  # pyright: ignore[reportUnknownMemberType]
+                    *[z3.Not(x) for x in U_M[p].values()]  # pyright: ignore[reportUnknownMemberType]
                 )
-        else:
-            assert c[v] == 0 or c[v] == 1
-            for u in einsum_nodes:
-                opt.add(  # pyright: ignore[reportUnknownMemberType]
-                    U_f_E[v][u] == False  # ruff: ignore[true-false-comparison]
-                )
-        # Boundary Condition: f(v) = 0 if preds(v) is empty
-        if not preds[v]:
-            opt.add(  # pyright: ignore[reportUnknownMemberType]
-                f[v] == False  # ruff: ignore[true-false-comparison]
-            )
-        # Boundary Condition: f(v) = 1 if succs(v) is empty
-        if not succs[v]:
-            opt.add(  # pyright: ignore[reportUnknownMemberType]
-                f[v] == True  # ruff: ignore[true-false-comparison]
-            )
+    # Eq. (5.9)
+    for v in V:
+        if len(preds[v]) == 0:
+            opt.add(z3.Not(f[v]))  # pyright: ignore[reportUnknownMemberType]
+
+    # Eq. (5.10)
+    for v in V:
+        if len(preds[v]) != 0 and v in V_out:
+            opt.add(f[v])  # pyright: ignore[reportUnknownMemberType]
 
     # Minimize the sum of materialized nodes (See Defn. (TODO) of the paper.)
     obj = z3.Sum(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
@@ -258,7 +264,7 @@ def solve_dgfem_materialization_eq_using_z3(
         tie_break_0 = z3.Sum(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             [
                 z3.If(  # pyright: ignore[reportUnknownMemberType]
-                    f[v], int(c[v] == 1), int(c[v] != 1)
+                    f[v], v in V_ein, v not in V_ein
                 )
                 for v in V
             ]
@@ -266,13 +272,13 @@ def solve_dgfem_materialization_eq_using_z3(
         tie_break_1 = z3.Sum(  # pyright: ignore[reportUnknownMemberType, reportUnknownVariableType]
             [
                 z3.If(  # pyright: ignore[reportUnknownMemberType]
-                    U_f_E[v][u],
+                    U_M[v][u],
                     get_einsum_tiebreak_cost(
                         cast("pt.Einsum", dfg.node_to_id.inv[u])
                     ),
                     0,
                 )
-                for u in einsum_nodes
+                for u in V_ein
                 for v in V
             ]
         )
@@ -282,26 +288,22 @@ def solve_dgfem_materialization_eq_using_z3(
     if opt.check() == z3.sat:  # pyright: ignore[reportUnknownMemberType]
         m = opt.model()
         if False:
-            print(
-                "Optimal Materialization Strategy:"
-            )  # pyright: ignore[reportUnreachable]
+            print("Optimal Materialization Strategy:")  # pyright: ignore[reportUnreachable]
             i = 0
             for v in sorted(V):
                 val = 1 if z3.is_true(m[f[v]]) else 0
                 if val:
-                    print(f"{i}: {v}, {c[v] = }.")
+                    print(f"{i}: {v}, {v in V_ein = }.")
                 i += val
             print("Z3 solver stats:", opt.statistics())
 
-        return frozenset(
-            {
-                dfg.node_to_id.inv[v]
-                for v in V
-                if z3.is_true(m[f[v]]) and (len(succs[v]) > 0)
-            }
-        )
+        return frozenset({
+            dfg.node_to_id.inv[v]
+            for v in V
+            if z3.is_true(m[f[v]]) and (v not in V_out)
+        })
     else:
-        raise NotImplementedError("The materialization problem was unsatisfiable.")
+        raise RuntimeError("The materialization problem was unsatisfiable.")
 
 
 def get_arrays_to_materialize(
